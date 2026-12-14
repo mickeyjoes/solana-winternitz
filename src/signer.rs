@@ -390,6 +390,78 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_copy_can_match_the_chain_after_an_unconfirmed_signature() {
+        use crate::SigningKey as Once;
+
+        let dir = std::env::temp_dir().join(std::format!("winternitz-copy-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("local.key");
+        let backup = dir.join("backup.key");
+
+        let seed = [42; SEED_LEN];
+        let mut local = Once::create(&path, &seed, 0).unwrap();
+        let public = local.verifying_key();
+        // Different paths have independent locks. Never sign from the copy.
+        fs::copy(&path, &backup).unwrap();
+        let peer = Once::open(&backup).unwrap();
+
+        let a = [1; MESSAGE_LEN];
+        let b = [2; MESSAGE_LEN];
+        let mut counter = 0u32;
+        let signature = local
+            .sign_with(&a, |salt| {
+                salt.fill(0);
+                salt[..4].copy_from_slice(&counter.to_le_bytes());
+                counter += 1;
+                Ok(())
+            })
+            .unwrap();
+        // Observe the committed record at return, before dropping the signer.
+        let committed = fs::read(&path).unwrap();
+        assert_eq!(&committed[NEXT_LEAF..HAS_MESSAGE], &1u32.to_be_bytes());
+        assert_eq!(&committed[MESSAGE..SALT], &a);
+        drop(local);
+
+        // Rebroadcast uses the original bytes without calling the signer.
+        assert_eq!(public.verify(&a, &signature), Ok(()));
+        assert_eq!(
+            public.verify(&b, &signature),
+            Err(crate::Error::InvalidSignature)
+        );
+
+        // The caller saw the signature leave, but the transaction never landed.
+        // The caller must check the minimum even on an already open handle.
+        let chain_minimum = 0;
+        let trusted_minimum = 1;
+        let require_minimum = |key: Once, minimum| (key.next_leaf() >= minimum).then_some(key);
+        let check_stale = |key: Once| {
+            assert_eq!(key.verifying_key(), public);
+            assert_eq!(key.next_leaf(), chain_minimum);
+            let key = require_minimum(key, chain_minimum).unwrap();
+            assert!(require_minimum(key, trusted_minimum).is_none());
+        };
+        check_stale(peer);
+
+        let mut current = require_minimum(Once::open(&path).unwrap(), trusted_minimum).unwrap();
+        assert!(matches!(
+            current.sign_with(&b, |_| panic!("spent key requested entropy")),
+            Err(SigningError::Exhausted)
+        ));
+        drop(current);
+
+        // Now restore the pre-signing backup to the original path.
+        fs::copy(&backup, &path).unwrap();
+        check_stale(Once::open(&path).unwrap());
+
+        // Recovery from the seed at the trusted minimum leaves no unused leaf.
+        let recovered = Once::create(dir.join("recovered.key"), &seed, trusted_minimum).unwrap();
+        assert_eq!(recovered.verifying_key(), public);
+        assert_eq!(recovered.remaining(), 0);
+        drop(recovered);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn inconsistent_retry_records_and_legacy_files_are_rejected() {
         let dir =
             std::env::temp_dir().join(std::format!("winternitz-corrupt-{}", std::process::id()));

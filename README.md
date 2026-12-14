@@ -93,8 +93,12 @@ Resume with `SigningKey::open("once.key")`. Use one key file on a trusted local
 filesystem, always through the same path. Never restore an older copy or
 replace its `.lock` file. A signing attempt spends the key even on failure;
 a failed transaction does not restore it. Exact retries return the saved
-signature; any other message is refused. One seed makes one key file: two files of one seed
-sign the same leaves. To restore a key from its seed after the file is lost,
+signature; any other message is refused. To rebroadcast an unchanged
+authorization, resend the signed bytes without signing again.
+
+Use one file per seed. Copies sign the same leaves, and file locks cannot
+coordinate them across devices. Reject a file whose `next_leaf()` is below
+an independently trusted minimum. To restore a key after losing the file,
 pass a leaf past every one it may have signed as the last argument of
 `create`, counting signatures in transactions that never landed: a leaf the
 chain never accepted may still have been signed and seen. A one-time key that may have signed is spent.
